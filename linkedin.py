@@ -19,17 +19,28 @@ def init_db(conn):
         CREATE TABLE IF NOT EXISTS results (
             row_index INTEGER PRIMARY KEY,
             linkedin_url TEXT,
+            title TEXT,
             search_engine TEXT,
             status TEXT DEFAULT 'pending'
         )
         """
     )
     conn.commit()
+    _ensure_title_column(conn)
+
+
+def _ensure_title_column(conn):
+    """Backward compatibility: DBs created by an older version of this script
+    won't have the 'title' column yet. Add it if missing."""
+    cols = [row[1] for row in conn.execute("PRAGMA table_info(results)")]
+    if "title" not in cols:
+        conn.execute("ALTER TABLE results ADD COLUMN title TEXT")
+        conn.commit()
 
 
 def get_status(conn, row_index):
     cur = conn.execute(
-        "SELECT status, linkedin_url, search_engine FROM results WHERE row_index = ?",
+        "SELECT status, linkedin_url, title, search_engine FROM results WHERE row_index = ?",
         (row_index,),
     )
     return cur.fetchone()
@@ -47,14 +58,14 @@ def upsert_pending(conn, row_index):
     conn.commit()
 
 
-def update_result(conn, row_index, linkedin_url, engine):
+def update_result(conn, row_index, linkedin_url, title, engine):
     conn.execute(
         """
         UPDATE results
-        SET linkedin_url = ?, search_engine = ?, status = 'done'
+        SET linkedin_url = ?, title = ?, search_engine = ?, status = 'done'
         WHERE row_index = ?
         """,
-        (linkedin_url, engine, row_index),
+        (linkedin_url, title, engine, row_index),
     )
     conn.commit()
 
@@ -86,6 +97,12 @@ def extract_real_url(href):
                 except Exception:
                     return href
             return u
+    if "google.com" in parsed.netloc and parsed.path == "/url":
+        qs = parse_qs(parsed.query)
+        if "q" in qs:
+            return qs["q"][0]
+        if "url" in qs:
+            return qs["url"][0]
     return href
 
 
@@ -94,11 +111,99 @@ def is_linkedin_url(url):
 
 
 # ---------------------------------------------------------------------------
+# Title extraction helpers
+# ---------------------------------------------------------------------------
+async def _element_text(el):
+    """Try a few common ways of reading an element's visible text.
+
+    pydoll's WebElement.text is an *async property* (await el.text, calling
+    it as el.text() fails since it's a coroutine object, not callable), and
+    get_attribute() is a *synchronous* method (no await; it reads from the
+    attributes snapshot captured when the element was located, so awaiting
+    its return value raises TypeError and was being swallowed below).
+    """
+    if el is None:
+        return ""
+    try:
+        text = await el.text
+        if text:
+            return text.strip()
+    except Exception:
+        pass
+    # Some result markup (e.g. Brave's line-clamped div.title) visually
+    # truncates the text with CSS but stashes the full string in the HTML
+    # 'title' attribute for the tooltip. Check that before innerText/
+    # textContent, which can come back empty for such elements.
+    for attr in ("title", "innerText", "textContent"):
+        try:
+            text = el.get_attribute(attr)
+            if text:
+                return text.strip()
+        except Exception:
+            pass
+    return ""
+
+
+async def extract_title(link, title_selector=None):
+    """Best-effort extraction of the raw title/snippet text for a result link."""
+    try:
+        if title_selector:
+            try:
+                title_el = await link.query(title_selector, timeout=5)
+                print(f"  Found title element for selector {title_selector}: {title_el}")
+            except Exception:
+                title_el = None
+            if title_el:
+                text = await _element_text(title_el)
+                if text:
+                    return clean_title(text)
+        text = await _element_text(link)
+        return clean_title(text) if text else ""
+    except Exception:
+        return ""
+
+
+def clean_title(raw_title):
+    """Turn a raw search-result headline like
+    'Richard An - Senior Manager at Realtek Semiconductor ...'
+    into just the job title, e.g. 'Senior Manager'.
+
+    This is heuristic (search engines don't give us structured data), so it
+    may not be perfect for every snippet format.
+    """
+    if not raw_title:
+        return ""
+    text = raw_title.strip()
+    if text.endswith("..."):
+        text = text[:-3].strip()
+    text = text.rstrip(". ").strip()
+
+    # LinkedIn snippets are usually "Name - Title at Company" / "Name | Title - Company"
+    title_part = text
+    for sep in (" - ", " – ", " — ", " | "):
+        if sep in text:
+            parts = text.split(sep)
+            if len(parts) >= 2:
+                title_part = parts[1]
+                break
+
+    for at_sep in (" at ", " @ "):
+        if at_sep in title_part:
+            title_part = title_part.split(at_sep)[0]
+            break
+
+    return title_part.strip(" .-|")
+
+
+# ---------------------------------------------------------------------------
 # Per-engine search functions (pydoll / async)
 # ---------------------------------------------------------------------------
-async def _first_result(links):
-    """Scan all result links; prefer a LinkedIn match, else fall back to first valid URL."""
+async def _first_result(links, want_title=False, title_selector=None):
+    """Scan all result links; prefer a LinkedIn match, else fall back to first
+    valid URL. Returns (url, title) - title is '' when want_title is False or
+    no title could be extracted."""
     fallback = None
+    fallback_title = ""
     for link in links:
         try:
             href = link.get_attribute("href")
@@ -109,24 +214,46 @@ async def _first_result(links):
         real = extract_real_url(href)
         if not real:
             continue
+
+        title = ""
+        if want_title:
+            title = await extract_title(link, title_selector)
+
         if is_linkedin_url(real):
-            return real
+            return real, title
         if fallback is None:
             fallback = real
-    return fallback
+            fallback_title = title
+    return fallback, fallback_title
 
 
-async def search_bing(page, query):
+async def search_google(page, query, want_title=False):
+    url = f"https://www.google.com/search?q={quote_plus(query)}"
+    await page.go_to(url, timeout=20)
+    await asyncio.sleep(1.5)
+    # Google's organic result links carry this jsname attribute as of 2026.
+    links = await page.query("div#rso span[jsaction*='trigger'] a']", timeout=20, find_all=True)
+    if not links:
+        # Fallback in case Google changes the jsname/markup.
+        links = await page.query("div.yuRUbf a, div.MjjYud a[href]", timeout=10, find_all=True)
+    if not links:
+        return None, ""
+    # The <h3> headline lives inside the result anchor.
+    return await _first_result(links, want_title, title_selector="h3")
+
+
+async def search_bing(page, query, want_title=False):
     url = f"https://www.bing.com/search?q={quote_plus(query)}"
     await page.go_to(url, timeout=20)
     await asyncio.sleep(1.5)
     links = await page.query("h2 a", timeout=20, find_all=True)
     if not links:
-        return None
-    return await _first_result(links)
+        return None, ""
+    # Bing's <a> itself wraps the headline text, so no separate title selector.
+    return await _first_result(links, want_title, title_selector=None)
 
 
-async def search_yandex(page, query):
+async def search_yandex(page, query, want_title=False):
     url = f"https://yandex.com/search/?text={quote_plus(query)}"
     await page.go_to(url, timeout=20)
     await asyncio.sleep(1.5)
@@ -136,11 +263,13 @@ async def search_yandex(page, query):
         find_all=True
     )
     if not links:
-        return None
-    return await _first_result(links)
+        return None, ""
+    # Yandex result titles aren't reliably extractable from this markup, so we
+    # never attempt it here even when --title was requested.
+    return await _first_result(links, want_title=False, title_selector=None)
 
 
-async def search_brave(page, query):
+async def search_brave(page, query, want_title=False):
     url = f"https://search.brave.com/search?q={quote_plus(query)}"
     await page.go_to(url, timeout=20)
     await asyncio.sleep(1.5)
@@ -150,35 +279,37 @@ async def search_brave(page, query):
         find_all=True
     )
     if not links:
-        return None
-    return await _first_result(links)
+        return None, ""
+    return await _first_result(links, want_title, title_selector="div.title")
 
 
 ENGINES = [
     ("brave", search_brave),
+    # ("google", search_google),
     ("yandex", search_yandex),
-    ("bing", search_bing),
+    # ("bing", search_bing),
 ]
 
 
-async def find_linkedin_url(page, query):
-    """Try each engine in order. Returns (url_or_empty, engine_used)."""
+async def find_linkedin_url(page, query, want_title=False):
+    """Try each engine in order. Returns (url_or_empty, title_or_empty, engine_used)."""
     if not query:
-        return "", ""
+        return "", "", ""
     for engine_name, search_fn in ENGINES:
         try:
-            first_url = await search_fn(page, query)
+            first_url, first_title = await search_fn(page, query, want_title)
+            print(f"  [{engine_name}] first result: {first_url or '(none)'}; title: {first_title or '(none)'}")
         except Exception as e:
             print(f"  [{engine_name}] error: {e}")
-            first_url = None
+            first_url, first_title = None, ""
         if first_url:
             if is_linkedin_url(first_url):
-                return first_url, engine_name
-            return "", engine_name  # got a result, but not linkedin -> stop
+                return first_url, first_title, engine_name
+            return "", "", engine_name  # got a result, but not linkedin -> stop
         else:
             print(f"  [{engine_name}] no result / failed, falling back...")
             await asyncio.sleep(1)
-    return "", "none"
+    return "", "", "none"
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +393,12 @@ def parse_args():
         "--delay", type=float, default=1.5,
         help="Seconds to sleep between searches (default: 1.5)."
     )
+    parser.add_argument(
+        "--title", action="store_true",
+        help="Also extract a job-title snippet for each result and add a "
+             "'title' column to the output CSV. Supported on Google, Bing, "
+             "and Brave; Yandex results never include a title."
+    )
     return parser.parse_args()
 
 
@@ -286,23 +423,33 @@ async def run(args):
         print(f"No data rows found in {args.csv}")
         return
 
-    # Ensure the header has a "linkedin_url" column at the end (if header used)
+    # Ensure the header has "linkedin_url" (and, if requested, "title") columns.
     if has_header:
         if "linkedin_url" not in header:
             header = header + ["linkedin_url"]
         li_col_idx = header.index("linkedin_url")
-    else:
-        # Without a header, just make sure every row has a trailing slot.
-        li_col_idx = None
 
-    # Make sure every row has enough columns for the linkedin_url slot.
-    max_cols = max(len(r) for r in rows)
-    target_len = max(max_cols, (li_col_idx + 1) if li_col_idx is not None else max_cols + 1)
+        if args.title:
+            if "title" not in header:
+                header = header + ["title"]
+            title_col_idx = header.index("title")
+        else:
+            title_col_idx = None
+
+        max_cols = max(len(r) for r in rows)
+        target_len = max(max_cols, len(header))
+    else:
+        # Without a header, just append fresh trailing slot(s) for the new columns.
+        max_cols = max(len(r) for r in rows)
+        extra_slots = 2 if args.title else 1
+        target_len = max_cols + extra_slots
+        li_col_idx = max_cols
+        title_col_idx = max_cols + 1 if args.title else None
+
+    # Make sure every row has enough columns for the new slot(s).
     for r in rows:
         while len(r) < target_len:
             r.append("")
-    if li_col_idx is None:
-        li_col_idx = target_len - 1  # last column holds the linkedin url
 
     conn = sqlite3.connect(db_path)
     init_db(conn)
@@ -317,6 +464,8 @@ async def run(args):
             if existing and existing[0] == "done":
                 # Already searched in a previous run -> just reuse the value.
                 row[li_col_idx] = existing[1] or ""
+                if args.title and title_col_idx is not None:
+                    row[title_col_idx] = existing[2] or ""
                 continue
 
             upsert_pending(conn, idx)
@@ -324,10 +473,16 @@ async def run(args):
             query = f"{search_terms} linkedin".strip()
             print(f"[row {idx}] Searching: {search_terms!r}")
 
-            linkedin_url, engine = await find_linkedin_url(page, query)
-            update_result(conn, idx, linkedin_url, engine)
+            linkedin_url, title, engine = await find_linkedin_url(
+                page, query, want_title=args.title
+            )
+            update_result(conn, idx, linkedin_url, title, engine)
             row[li_col_idx] = linkedin_url
-            print(f"  -> {linkedin_url or '(not found)'} (via {engine})")
+            if args.title and title_col_idx is not None:
+                row[title_col_idx] = title
+
+            title_note = f" title={title!r}" if args.title else ""
+            print(f"  -> {linkedin_url or '(not found)'}{title_note} (via {engine})")
 
             await asyncio.sleep(args.delay)  # be polite, avoid rate limiting/blocking
 

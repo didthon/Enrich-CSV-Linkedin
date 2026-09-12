@@ -1,1 +1,3 @@
 pydoll-python
+beautifulsoup4
+requests
